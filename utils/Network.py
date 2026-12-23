@@ -4,10 +4,57 @@ import snntorch.surrogate
 import torch.nn as nn
 import torch.nn.functional as F
 
+
 def surrogate_step(x, threshold=0.5, slope=25):
     hard = (x >= threshold).float()
     soft = torch.sigmoid(slope * (x - threshold))
     return (hard - soft).detach() + soft
+
+
+def _forward_single_layer(model, inputs, return_latent):
+    """Run one encoder and decoder step per input timestep."""
+    encoder_membrane = model.lif1.init_leaky()
+    decoder_membrane = model.lif2.init_leaky()
+    latent_steps = []
+    output_steps = []
+
+    for timestep in range(inputs.size(2)):
+        frame = inputs[:, :, timestep]
+        latent, encoder_membrane = model.lif1(model.encoder(frame), encoder_membrane)
+        output, decoder_membrane = model.lif2(model.decoder(latent), decoder_membrane)
+        latent_steps.append(latent)
+        output_steps.append(output)
+
+    reconstruction = torch.stack(output_steps, dim=2)
+    if return_latent:
+        return reconstruction, torch.stack(latent_steps, dim=2)
+    return reconstruction
+
+
+def _forward_multilayer(model, inputs, return_latent):
+    """Keep one membrane state per layer across the input sequence."""
+    encoder_count = len(model.encoder_layers)
+    membranes = [lif.init_leaky() for lif in model.lif_layers]
+    latent_steps = []
+    output_steps = []
+
+    for timestep in range(inputs.size(2)):
+        signal = inputs[:, :, timestep]
+        for index, layer in enumerate(model.encoder_layers):
+            signal, membranes[index] = model.lif_layers[index](layer(signal), membranes[index])
+            if index == encoder_count - 1:
+                latent_steps.append(signal)
+
+        for index, layer in enumerate(model.decoder_layers, start=encoder_count):
+            signal, membranes[index] = model.lif_layers[index](layer(signal), membranes[index])
+
+        output_steps.append(signal)
+
+    reconstruction = torch.stack(output_steps, dim=2)
+    if return_latent:
+        return reconstruction, torch.stack(latent_steps, dim=2)
+    return reconstruction
+
 
 class SingleLayerAutoencoder(nn.Module):
     def __init__(self, input_size, hidden_size):
@@ -23,26 +70,11 @@ class SingleLayerAutoencoder(nn.Module):
         self.name = "SingleLayerAutoencoder"
 
     def forward(self, x, ret_lat=False):
-        mem1 = self.lif1.init_leaky()
-        mem2 = self.lif2.init_leaky()
-
-        spk_lat = []
-        spk_out = []
-
-        for t in range(x.size(2)):
-            spk1, mem1 = self.lif1(self.encoder(x[:, :, t]), mem1)
-            spk2, mem2 = self.lif2(self.decoder(spk1), mem2)
-
-            spk_lat.append(spk1)
-            spk_out.append(spk2)
-
-        if ret_lat:
-            return torch.stack(spk_out, dim=2), torch.stack(spk_lat, dim=2)
-
-        return torch.stack(spk_out, dim=2)
+        return _forward_single_layer(self, x, ret_lat)
 
     def get_total_layers(self):
         return 2
+
 
 class SingleLayerAutoencoderTrainable(nn.Module):
     def __init__(self, input_size, hidden_size, learn_beta=True, learn_threshold=True):
@@ -58,23 +90,7 @@ class SingleLayerAutoencoderTrainable(nn.Module):
         self.name = "SingleLayerAutoencoderTrainable"
 
     def forward(self, x, ret_lat=False):
-        mem1 = self.lif1.init_leaky()
-        mem2 = self.lif2.init_leaky()
-
-        spk_lat = []
-        spk_out = []
-
-        for t in range(x.size(2)):
-            spk1, mem1 = self.lif1(self.encoder(x[:, :, t]), mem1)
-            spk2, mem2 = self.lif2(self.decoder(spk1), mem2)
-
-            spk_lat.append(spk1)
-            spk_out.append(spk2)
-
-        if ret_lat:
-            return torch.stack(spk_out, dim=2), torch.stack(spk_lat, dim=2)
-
-        return torch.stack(spk_out, dim=2)
+        return _forward_single_layer(self, x, ret_lat)
 
     def get_total_layers(self):
         return 2
@@ -110,40 +126,14 @@ class MultilayerAE(nn.Module):
         self.name = "MultilayerAE"
 
     def forward(self, x, ret_lat=False):
-        mems = [lif.init_leaky() for lif in self.lif_layers]
-
-        spk_lat = []
-        spk_out = []
-
-        for t in range(x.size(2)):
-            out = x[:, :, t]
-            for i in range(len(self.encoder_layers)):
-                out, mems[i] = self.lif_layers[i](self.encoder_layers[i](out), mems[i])
-                if i == len(self.encoder_layers) - 1:
-                    spk_lat.append(out)
-
-            for i in range(len(self.decoder_layers)):
-                out, mems[len(self.encoder_layers) + i] = self.lif_layers[len(self.encoder_layers) + i](self.decoder_layers[i](out), mems[len(self.encoder_layers) + i])
-
-            spk_out.append(out)
-
-        if ret_lat:
-            return torch.stack(spk_out, dim=2), torch.stack(spk_lat, dim=2)
-
-        return torch.stack(spk_out, dim=2)
+        return _forward_multilayer(self, x, ret_lat)
 
     def get_total_layers(self):
         return len(self.encoder_layers) + len(self.decoder_layers)
 
     def freeze_but(self, layer_idx):
-        temp_layer_list = self.encoder_layers + self.decoder_layers
-        for i, layer in enumerate(temp_layer_list):
-            if i != layer_idx:
-                for param in layer.parameters():
-                    param.requires_grad = False
-            else:
-                for param in layer.parameters():
-                    param.requires_grad = True
+        for index, layer in enumerate(self.encoder_layers + self.decoder_layers):
+            layer.requires_grad_(index == layer_idx)
 
     def learn_all(self):
         for layer in self.encoder_layers + self.decoder_layers:
@@ -186,40 +176,14 @@ class MultilayerAETrainable(nn.Module):
         self.name = "MultilayerAETrainable"
 
     def forward(self, x, ret_lat=False):
-        mems = [lif.init_leaky() for lif in self.lif_layers]
-
-        spk_lat = []
-        spk_out = []
-
-        for t in range(x.size(2)):
-            out = x[:, :, t]
-            for i in range(len(self.encoder_layers)):
-                out, mems[i] = self.lif_layers[i](self.encoder_layers[i](out), mems[i])
-                if i == len(self.encoder_layers) - 1:
-                    spk_lat.append(out)
-
-            for i in range(len(self.decoder_layers)):
-                out, mems[len(self.encoder_layers) + i] = self.lif_layers[len(self.encoder_layers) + i](self.decoder_layers[i](out), mems[len(self.encoder_layers) + i])
-
-            spk_out.append(out)
-
-        if ret_lat:
-            return torch.stack(spk_out, dim=2), torch.stack(spk_lat, dim=2)
-
-        return torch.stack(spk_out, dim=2)
+        return _forward_multilayer(self, x, ret_lat)
 
     def get_total_layers(self):
         return len(self.encoder_layers) + len(self.decoder_layers)
 
     def freeze_but(self, layer_idx):
-        temp_layer_list = self.encoder_layers + self.decoder_layers
-        for i, layer in enumerate(temp_layer_list):
-            if i != layer_idx:
-                for param in layer.parameters():
-                    param.requires_grad = False
-            else:
-                for param in layer.parameters():
-                    param.requires_grad = True
+        for index, layer in enumerate(self.encoder_layers + self.decoder_layers):
+            layer.requires_grad_(index == layer_idx)
 
     def learn_all(self):
         for layer in self.encoder_layers + self.decoder_layers:
@@ -314,6 +278,7 @@ class RecurrentSingleLayerAutoencoder(nn.Module):
 
     def get_total_layers(self):
         return 2
+
 
 class RecurrentSpikingAutoencoder(nn.Module):
     def __init__(self, input_size, recurrent_size, encoder_sizes, decoder_sizes, beta=0.9, multiply_weights=False, threshold=1.0):
@@ -412,6 +377,7 @@ class RecurrentSpikingAutoencoder(nn.Module):
             for param in layer.parameters():
                 param.requires_grad = False
 
+
 class RecurrentTanhAutoencoder(nn.Module):
     def __init__(self, input_size, recurrent_size, encoder_sizes, decoder_sizes):
         super().__init__()
@@ -473,8 +439,10 @@ class RecurrentTanhAutoencoder(nn.Module):
     def get_total_layers(self):
         return len(self.encoder_layers) + len(self.decoder_layers) + 1
 
+
 def step_threshold(x, threshold=0.5):
     return (x >= threshold).float()
+
 
 class StepRNNCell(nn.Module):
     def __init__(self, input_size, hidden_size, threshold=0.5, slope=25):
@@ -493,6 +461,7 @@ class StepRNNCell(nn.Module):
 
     def forward(self, x, h):
         return self.step(self.input_linear(x) + self.recurrent_linear(h))
+
 
 class RecurrentStepAutoencoder(nn.Module):
     def __init__(self, input_size, recurrent_size, encoder_sizes, decoder_sizes, multiply_weights=False):
@@ -532,28 +501,22 @@ class RecurrentStepAutoencoder(nn.Module):
         outputs = []
 
         for t in range(x.size(2)):
-            # print("====================================================================")
             out = x[:, :, t]
-            # print(out)
 
             for layer in self.encoder_layers:
                 out = surrogate_step(layer(out))
-                # print(out)
 
             h = self.recurrent(out, h)
             latents.append(h)
 
             out = surrogate_step(h)
-            # print(out)
 
             for layer in self.decoder_layers:
                 out = surrogate_step(layer(out))
-                # print(out)
 
             out = self.output_layer(out)
 
             out = surrogate_step(out)
-            # print(out)
             # out = step_threshold(out)
             outputs.append(out)
 
@@ -567,6 +530,7 @@ class RecurrentStepAutoencoder(nn.Module):
 
     def get_total_layers(self):
         return len(self.encoder_layers) + len(self.decoder_layers) + 1
+
 
 class UNetSpikingAutoencoder(nn.Module):
     """

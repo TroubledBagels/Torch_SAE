@@ -2,22 +2,8 @@ import torch
 import tqdm
 import utils.CMAES as C
 import matplotlib.pyplot as plt
-import torch.nn.functional as F
+from FreezeTrain import van_rossum_loss
 
-def van_rossum_loss(pred_spikes, target_spikes, tau=10.0):
-    alpha = torch.exp(torch.tensor(-1.0 / tau, device=pred_spikes.device))
-
-    pred_trace = torch.zeros_like(pred_spikes)
-    target_trace = torch.zeros_like(target_spikes)
-
-    pred_trace[..., 0] = pred_spikes[..., 0]
-    target_trace[..., 0] = target_spikes[..., 0]
-
-    for t in range(1, pred_spikes.shape[-1]):
-        pred_trace[..., t] = alpha * pred_trace[..., t - 1] + pred_spikes[..., t]
-        target_trace[..., t] = alpha * target_trace[..., t - 1] + target_spikes[..., t]
-
-    return F.mse_loss(pred_trace, target_trace)
 
 def train_mixed_network(model, tr_dl, te_dl, criterion, device="cuda", num_epochs=20, decoder_lr=1e-3, sigma=0.05, population_size=None, cma_max_batches=None, plot=False, cma_generations_per_epoch=3):
     model.to(device)

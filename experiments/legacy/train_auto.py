@@ -22,6 +22,7 @@ import torch
 from pathlib import Path
 import sys
 
+
 def load_pretrained_layers(net, folder, device):
     """
     Load pretrained layer_N_weights.npy files into a multilayer autoencoder.
@@ -268,6 +269,7 @@ def load_pretrained_layers(net, folder, device):
 
     return loaded_target_indices
 
+
 def generate_gradient_view(model, test_loader, output_dir, loss_mode, device):
     sample, _ = next(iter(test_loader))
 
@@ -300,6 +302,7 @@ def generate_gradient_view(model, test_loader, output_dir, loss_mode, device):
         raise ValueError(f"Unknown gradient viewer loss mode: {loss_mode}")
 
     return paths
+
 
 scheduler = None
 
@@ -370,10 +373,10 @@ te_dl = torch.utils.data.DataLoader(te_ds, batch_size=32, shuffle=False)
 
 # net = N.SingleLayerAutoencoder(20, 15)
 # net = N.SingleLayerAutoencoderTrainable(20, 8)
-if "-urban" in flags:
-    net = N.MultilayerAETrainable(20, [16, 12, 8])
-if "-shd" in flags:
-    net = N.MultilayerAETrainable(700, [222, 70])
+# if "-urban" in flags:
+#     net = N.MultilayerAETrainable(20, [16, 12, 8])
+# if "-shd" in flags:
+#     net = N.MultilayerAETrainable(700, [222, 70])
 # net = N.MultilayerAETrainable(20, [16, 12])
 # net = N.SingleLayerAutoencoderTrainable(700, 70)
 # net = N.UNetSpikingAutoencoder(
@@ -385,15 +388,15 @@ if "-shd" in flags:
 #     learn_threshold=True,
 #     concat_mode="spatial"
 # )
-# net = N.RecurrentSpikingAutoencoder(
-#     input_size=20,
-#     recurrent_size=16,
-#     encoder_sizes=[32],
-#     decoder_sizes=[32],
-#     beta=0,
-#     multiply_weights=True,
-#     threshold=0.5
-# )
+net = N.RecurrentSpikingAutoencoder(
+    input_size=700,
+    recurrent_size=140,
+    encoder_sizes=[313],
+    decoder_sizes=[313],
+    beta=0,
+    multiply_weights=True,
+    threshold=0.5
+)
 # net = N.RecurrentStepAutoencoder(
 #     20,
 #     16,
@@ -413,7 +416,7 @@ TRAIN = True
 MULTILAYER = True
 LOAD = False
 DECOLLE = False
-SYMMETRIC = True
+SYMMETRIC = False
 TREE = False
 ONLY_LATENT = False
 
@@ -474,8 +477,14 @@ else:
             layer.weight.data = layer.weight.data * 10.0
             layer.bias.data = layer.bias.data * 10.0
     else:
-        net.encoder.weight.data = net.encoder.weight.data * 10.0
-        net.decoder.weight.data = net.decoder.weight.data * 10.0
+        try:
+            net.encoder.weight.data = net.encoder.weight.data * 10.0
+            net.decoder.weight.data = net.decoder.weight.data * 10.0
+        except AttributeError:
+            for e in net.encoder_layers:
+                e.weight.data = e.weight.data * 10.0
+            for d in net.decoder_layers:
+                d.weight.data = d.weight.data * 10.0
 
 training_interrupted = False
 
@@ -501,11 +510,11 @@ if TRAIN:
             scheduler_class = torch.optim.lr_scheduler.CosineAnnealingLR
             scheduler_kwargs = {"T_max": 50}
         elif scheduler == "plateau":
-            scheduler_class=torch.optim.lr_scheduler.ReduceLROnPlateau
-            scheduler_kwargs={"patience": 5, "factor": 0.5, "min_lr": 1e-6}
+            scheduler_class = torch.optim.lr_scheduler.ReduceLROnPlateau
+            scheduler_kwargs = {"patience": 5, "factor": 0.5, "min_lr": 1e-6}
         elif scheduler == "step":
-            scheduler_class=torch.optim.lr_scheduler.StepLR
-            scheduler_kwargs={"step_size": 1, "gamma": 0.5}
+            scheduler_class = torch.optim.lr_scheduler.StepLR
+            scheduler_kwargs = {"step_size": 1, "gamma": 0.5}
 
         symmetric_trainer = ST.ProgressiveSpikingAutoencoderTrainer(
             model=net,

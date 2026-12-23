@@ -2,6 +2,7 @@ import torch
 import torch.utils.data as data
 import matplotlib.pyplot as plt
 
+
 class SinWaveDS(data.Dataset):
     def __init__(self, channels, timesteps, wavelength=20, num_samples=1000):
         '''
@@ -35,6 +36,7 @@ class SinWaveDS(data.Dataset):
 
     def __getitem__(self, index):
         return self.data[index], 0
+
 
 if __name__ == '__main__':
     dataset = SinWaveDS(channels=20, timesteps=1000, frequency=50, num_samples=1)

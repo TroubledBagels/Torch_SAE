@@ -182,7 +182,6 @@ class DelayedSNN(BaseSNN):
             current1 = self.fc1(x)
             spk1, mem1 = self.lif1(current1, mem1)
 
-
             # ==========================================
             # LAYER 2
             #
@@ -203,7 +202,6 @@ class DelayedSNN(BaseSNN):
                     NUM_HIDDEN_2,
                     device=device
                 )
-
 
             # ==========================================
             # LAYER 3
@@ -226,7 +224,6 @@ class DelayedSNN(BaseSNN):
                     device=device
                 )
 
-
             # ==========================================
             # Register / delay update
             # ==========================================
@@ -237,11 +234,9 @@ class DelayedSNN(BaseSNN):
             if t >= 1:
                 delay_2_to_3 = spk2
 
-
             spk1_history.append(spk1)
             spk2_history.append(spk2)
             spk3_history.append(spk3)
-
 
         return (
             torch.stack(spk1_history),
@@ -252,6 +247,7 @@ class DelayedSNN(BaseSNN):
 # ============================================================
 # Create the two networks
 # ============================================================
+
 
 instant_net = InstantaneousSNN()
 

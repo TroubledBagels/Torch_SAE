@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import snntorch as snn
 import snntorch.surrogate
 
+
 @dataclass
 class RecurrentParams:
     hidden_size: int
@@ -28,6 +29,7 @@ class SurrogateSpike(torch.autograd.Function):
 
 
 spike_fn = SurrogateSpike.apply
+
 
 class LIFProjection(nn.Module):
     def __init__(self, input_size, latent_size, beta=0.9, threshold=1.0, train_mode="backprop"):
@@ -85,6 +87,7 @@ class LIFProjection(nn.Module):
             return list(self.projection.parameters())
 
         return []
+
 
 class AllToAllLIF(nn.Module):
     def __init__(self, input_size, recurrent_params):
@@ -154,6 +157,7 @@ class AllToAllLIF(nn.Module):
             return spk_rec, mem_rec
 
         return spk_rec
+
 
 class MixedNetwork(nn.Module):
     def __init__(self, input_size, recurrent_params, decoder_sizes: list, latent_size=10, projection_train_mode='ga'):

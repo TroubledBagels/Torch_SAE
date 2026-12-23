@@ -17,5 +17,8 @@ dependencies = [
     "soundfile",
     "h5py",
     "dash",
-    "scikit-learn"
+    "scikit-learn",
+    "matplotlib_venn",
+    "venn",
+    "upsetplot"
 ]

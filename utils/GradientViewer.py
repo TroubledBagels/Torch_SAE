@@ -545,31 +545,37 @@ def _stage_gradients(layer_specs, recorder, outputs, stage_tensors):
     return grads
 
 
-def _edge_gradient_contributions(model, layer_specs, recorder):
+def _edge_gradient_contributions(model, layer_specs, recorder, node_indices=None):
     edge_data = []
 
-    for item in layer_specs:
+    for index, item in enumerate(layer_specs):
         path = item["module"]
         module = _get_module(model, path)
         records = recorder.records[path]
         per_timestep = []
+        weight = module.weight.detach().cpu()
+        if node_indices is not None:
+            source, destination = node_indices[index:index + 2]
+            weight = weight[destination][:, source]
 
         for record in records:
             src = record["input"][0].detach()
             pre = record["output"]
             grad_pre = _safe_grad(pre)[0]
+            if node_indices is not None:
+                src = src[source.to(src.device)]
+                grad_pre = grad_pre[destination.to(grad_pre.device)]
             contribution = grad_pre.unsqueeze(1) * src.unsqueeze(0)
             per_timestep.append(contribution.detach().cpu())
 
         edge_data.append({
             "name": item.get("name", path),
             "module": path,
-            "weight": module.weight.detach().cpu(),
+            "weight": weight,
             "grad": torch.stack(per_timestep, dim=0),
         })
 
     return edge_data
-
 
 
 def _stack_records(records, key):
@@ -637,7 +643,7 @@ def _build_unet_graph(model, layer_specs, recorder, outputs, structure):
 
         src_idx = len(stage_data)
         stage_data.append({"name": src_name, "activation": src_act.detach().cpu(), "gradient": src_grad.detach().cpu(),
-                           "neuron_module": None, "decay": [None]*src_act.size(0), "threshold": [None]*src_act.size(0)})
+                           "neuron_module": None, "decay": [None] * src_act.size(0), "threshold": [None] * src_act.size(0)})
         dst_idx = len(stage_data)
         neuron_path = item.get("neuron")
         neuron = _get_module(model, neuron_path) if neuron_path else None
@@ -659,7 +665,7 @@ def _build_unet_graph(model, layer_specs, recorder, outputs, structure):
                           "weight": module.weight.detach().cpu(), "grad": torch.stack(per_t),
                           "src": src_idx, "dst": dst_idx})
 
-    latent_stage = int(structure.get("latent_stage", 2*nenc-1))
+    latent_stage = int(structure.get("latent_stage", 2 * nenc - 1))
     return stage_data, edge_data, latent_stage
 
 
@@ -715,8 +721,11 @@ def _write_csvs(output_dir, losses, spike_density, stage_data, edge_data, target
                     target_value = ""
                     if stage_index == len(stage_data) - 1 and node < target.size(1):
                         target_value = target[0, node, t].item()
-                    elif stage_index == 0 and node < target.size(1):
-                        target_value = target[0, node, t].item()
+                    elif stage_index == 0:
+                        if stage.get("node_indices") is not None:
+                            target_value = activation[node, t].item()
+                        elif node < target.size(1):
+                            target_value = target[0, node, t].item()
 
                     writer.writerow([
                         t,
@@ -767,6 +776,7 @@ def _make_html(html_path, losses, spike_density, stage_data, edge_data, target, 
             "activation": stage["activation"].transpose(0, 1).tolist(),
             "gradient": stage["gradient"].transpose(0, 1).tolist(),
             "neuronModule": stage.get("neuron_module"),
+            "nodeIndices": stage.get("node_indices"),
             "decay": stage.get("decay", [None] * stage["activation"].size(0)),
             "threshold": stage.get("threshold", [None] * stage["activation"].size(0)),
         })
@@ -799,136 +809,638 @@ def _make_html(html_path, losses, spike_density, stage_data, edge_data, target, 
 
     html = r'''<!DOCTYPE html>
 <html lang="en">
+
 <head>
-<meta charset="utf-8">
-<title>Temporal Gradient Viewer</title>
-<style>
-body{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;margin:0;padding:6px;background:#fafafa;color:#222;overflow-x:hidden}
-.card{max-width:1500px;margin:0 auto 6px;background:white;border:1px solid #ddd;border-radius:8px;padding:6px 10px;box-shadow:0 1px 3px rgba(0,0,0,.04)}
-h1{font-size:19px;margin:0}h2{font-size:15px;margin:0}.topline{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:2px}.controls{display:grid;grid-template-columns:minmax(240px,1fr) auto auto auto auto;gap:7px;align-items:center;margin:2px 0}
-input[type=range]{width:100%}select,input[type=number]{font-size:11px;padding:1px 3px}svg{width:100%;height:auto;background:white;display:block}.edge{fill:none;stroke-linecap:round;pointer-events:stroke}.node{stroke:#333;stroke-width:1}.node-label{font-size:9px;dominant-baseline:middle}.param-label{font-size:7px;fill:#555;dominant-baseline:middle}.layer-label{font-size:13px;font-weight:600;text-anchor:middle}.small{font-size:10px;color:#666}.metric{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}.legend{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:1px 0;font-size:10px}.swatch{width:16px;height:3px;display:inline-block;vertical-align:middle;margin-right:3px}
-#network{max-height:57vh}.plot-row{display:grid;grid-template-columns:1fr 1fr;gap:6px;max-width:1500px;margin:0 auto}.plot-row .card{margin:0}#lossPlot,#densityPlot{max-height:16vh}.raster-card{max-width:1500px}.raster-wrap{width:100%;overflow-x:auto}.raster{width:100%;height:auto;display:block;border:1px solid #ddd;background:white;image-rendering:pixelated}@media(max-width:900px){.plot-row{grid-template-columns:1fr}#network{max-height:48vh}}
-</style>
-</head>
-<body>
-<div class="card">
-<div class="topline"><h1>Temporal Gradient Viewer</h1><div class="small">Structure: <span id="structureText"></span> · edge width/opacity = per-timestep contribution to full-sample BPTT gradient</div></div>
-<div class="controls"><input id="timeSlider" type="range" min="0" max="0" value="0" step="1"><label>Timestep <input id="timeNumber" type="number" min="0" value="0" style="width:68px"></label><label>View <select id="viewMode"><option value="gradient">Gradients</option><option value="spike">Spike routing</option></select></label><label>Normalise <select id="scaleMode"><option value="current">Current</option><option value="global">Global</option></select></label><label>Gradient scale <select id="gradScaleMode"><option value="linear">Linear</option><option value="log">Logarithmic</option></select></label></div>
-<div class="legend"><span id="legendPositive"><span class="swatch" id="swatchPositive" style="background:#d62728"></span><span id="positiveLabel">positive gradient</span></span><span id="legendNegative"><span class="swatch" id="swatchNegative" style="background:#1f77b4"></span><span id="negativeLabel">negative gradient</span></span><span>Loss: <span id="currentLoss" class="metric"></span></span><span>Latent spike density: <span id="currentDensity" class="metric"></span></span><span>Latent stage: <span id="latentStage" class="metric"></span></span><span>Loss mode: <span id="lossMode" class="metric"></span></span></div>
-<svg id="network" viewBox="0 0 1400 520"></svg>
-</div>
-<div class="plot-row"><div class="card"><div class="topline"><h2>Loss per timestep</h2><div class="small">Marker follows timestep</div></div><svg id="lossPlot" viewBox="0 0 680 165"></svg></div><div class="card"><div class="topline"><h2>Latent spike density</h2><div class="small">Fraction above spike threshold</div></div><svg id="densityPlot" viewBox="0 0 680 165"></svg></div></div>
-<div class="card raster-card"><div class="topline"><h2>Input</h2><div class="small">Channel × timestep · red line follows selected timestep</div></div><div class="raster-wrap"><canvas id="inputRaster" class="raster" width="1400" height="250"></canvas></div></div>
-<div class="card raster-card"><div class="topline"><h2>Reconstructed output</h2><div class="small">Channel × timestep · red line follows selected timestep</div></div><div class="raster-wrap"><canvas id="outputRaster" class="raster" width="1400" height="250"></canvas></div></div>
-<script>
-const D=__DATA__;
-const ns="http://www.w3.org/2000/svg",network=document.getElementById("network"),slider=document.getElementById("timeSlider"),number=document.getElementById("timeNumber"),currentLoss=document.getElementById("currentLoss"),currentDensity=document.getElementById("currentDensity"),lossMode=document.getElementById("lossMode"),viewMode=document.getElementById("viewMode"),scaleMode=document.getElementById("scaleMode"),gradScaleMode=document.getElementById("gradScaleMode"),swatchPositive=document.getElementById("swatchPositive"),swatchNegative=document.getElementById("swatchNegative"),positiveLabel=document.getElementById("positiveLabel"),negativeLabel=document.getElementById("negativeLabel");
-document.getElementById("structureText").textContent=D.structureText;document.getElementById("latentStage").textContent=`${D.latentStage}: ${D.stages[D.latentStage].name}`;slider.max=D.timesteps-1;number.max=D.timesteps-1;lossMode.textContent=D.lossMode;
-function svgEl(name,attrs={}){const el=document.createElementNS(ns,name);for(const[k,v]of Object.entries(attrs))el.setAttribute(k,v);return el}
-function yPositions(count,top=40,bottom=492){if(count===1)return[(top+bottom)/2];const step=(bottom-top)/(count-1);return Array.from({length:count},(_,i)=>top+i*step)}
-const nStages=D.stages.length,left=72,right=1328,xStep=nStages===1?0:(right-left)/(nStages-1),stagePos=[],nodes=[],edgeLines=[];
-for(let s=0;s<nStages;s++){const x=left+s*xStep,ys=yPositions(D.stages[s].size);stagePos.push(ys.map(y=>({x,y})));const label=svgEl("text",{x:x,y:22,class:"layer-label"});label.textContent=`${D.stages[s].name} (${D.stages[s].size})`;network.appendChild(label);nodes.push([])}
-for(let e=0;e<D.edges.length;e++){const edge=D.edges[e],lines=[];for(let dst=0;dst<D.stages[edge.dst].size;dst++)for(let src=0;src<D.stages[edge.src].size;src++){const a=stagePos[edge.src][src],b=stagePos[edge.dst][dst],line=svgEl("line",{x1:a.x+9,y1:a.y,x2:b.x-9,y2:b.y,class:"edge"}),title=svgEl("title");line.appendChild(title);network.appendChild(line);lines.push({line,title,src,dst})}edgeLines.push(lines)}
-function fmtParam(v){if(v===null||v===undefined)return null;const a=Math.abs(v);if((a!==0&&a<.001)||a>=100)return v.toExponential(1);return Number(v.toFixed(3)).toString()}
-function addNode(p,label,side,decay,threshold){const g=svgEl("g"),c=svgEl("circle",{cx:p.x,cy:p.y,r:8,class:"node",fill:"#eee"}),title=svgEl("title");c.appendChild(title);g.appendChild(c);const anchor=side==="left"?"end":"start",x=side==="left"?p.x-12:p.x+12,hasParams=decay!==null||threshold!==null;const tx=svgEl("text",{x:x,y:hasParams?p.y-3:p.y,"text-anchor":anchor,class:"node-label"});tx.textContent=label;g.appendChild(tx);let paramText=null;if(hasParams){paramText=svgEl("text",{x:x,y:p.y+5.5,"text-anchor":anchor,class:"param-label"});const parts=[];if(decay!==null)parts.push(`β=${fmtParam(decay)}`);if(threshold!==null)parts.push(`θ=${fmtParam(threshold)}`);paramText.textContent=parts.join("  ");g.appendChild(paramText)}network.appendChild(g);return{circle:c,title,paramText}}
-for(let s=0;s<nStages;s++)for(let i=0;i<D.stages[s].size;i++){const side=s===0?"left":"right",decay=D.stages[s].decay[i],threshold=D.stages[s].threshold[i];nodes[s].push(addNode(stagePos[s][i],`${s===0?"I":s===nStages-1?"O":"N"}${i}`,side,decay,threshold))}
-let globalGradMax=0;for(const edge of D.edges)for(let t=0;t<D.timesteps;t++)for(let dst=0;dst<edge.grad[t].length;dst++)for(let src=0;src<edge.grad[t][dst].length;src++)globalGradMax=Math.max(globalGradMax,Math.abs(edge.grad[t][dst][src]));if(globalGradMax===0)globalGradMax=1;
-let globalRouteMax=0;for(let e=0;e<D.edges.length;e++){const edge=D.edges[e],srcStage=D.stages[edge.src];for(let t=0;t<D.timesteps;t++)for(let src=0;src<srcStage.size;src++){const a=srcStage.activation[t][src];if(Math.abs(a)>D.spikeThreshold)for(let dst=0;dst<D.stages[edge.dst].size;dst++)globalRouteMax=Math.max(globalRouteMax,Math.abs(a*edge.weight[dst][src]))}}if(globalRouteMax===0)globalRouteMax=1;
-function gradColor(v){return v>0?"#d62728":v<0?"#1f77b4":"#aaa"}function routeColor(v){return v>0?"#2ca02c":v<0?"#9467bd":"#aaa"}function gradientRatio(v,m){if(m<=0)return 0;const q=Math.min(1,Math.abs(v)/m);if(gradScaleMode.value==="log")return Math.log1p(999999*q)/Math.log(1000000);return q}function nodeFill(v,m){const r=gradientRatio(v,m),a=.12+.78*r;return v>=0?`rgba(214,39,40,${a})`:`rgba(31,119,180,${a})`}function spikeNodeFill(a,threshold){const active=Math.abs(a)>threshold;return active?"rgba(44,160,44,.88)":"rgba(180,180,180,.18)"}
-function currentGradMax(t){let m=0;for(const edge of D.edges)for(let dst=0;dst<edge.grad[t].length;dst++)for(let src=0;src<edge.grad[t][dst].length;src++)m=Math.max(m,Math.abs(edge.grad[t][dst][src]));return m||1}
-function currentRouteMax(t){let m=0;for(let e=0;e<D.edges.length;e++){const edge=D.edges[e],srcStage=D.stages[edge.src];for(let src=0;src<srcStage.size;src++){const a=srcStage.activation[t][src];if(Math.abs(a)>D.spikeThreshold)for(let dst=0;dst<D.stages[edge.dst].size;dst++)m=Math.max(m,Math.abs(a*edge.weight[dst][src]))}}return m||1}
-function updateLegend(){if(viewMode.value==="gradient"){swatchPositive.style.background="#d62728";swatchNegative.style.background="#1f77b4";positiveLabel.textContent="positive gradient";negativeLabel.textContent="negative gradient"}else{swatchPositive.style.background="#2ca02c";swatchNegative.style.background="#9467bd";positiveLabel.textContent="positive routed signal";negativeLabel.textContent="negative routed signal"}}
-function updateNetwork(t){const gradientMode=viewMode.value==="gradient",edgeMax=gradientMode?(scaleMode.value==="global"?globalGradMax:currentGradMax(t)):(scaleMode.value==="global"?globalRouteMax:currentRouteMax(t));for(let e=0;e<D.edges.length;e++){const edge=D.edges[e],srcStage=D.stages[edge.src];for(const item of edgeLines[e]){const weight=edge.weight[item.dst][item.src];if(gradientMode){const g=edge.grad[t][item.dst][item.src],r=gradientRatio(g,edgeMax);item.line.setAttribute("stroke",gradColor(g));item.line.setAttribute("stroke-width",.2+4.5*r);item.line.setAttribute("stroke-opacity",.025+.94*r);item.title.textContent=`${edge.name}: ${item.src} → ${item.dst}\nmodule=${edge.module}\nweight=${weight.toExponential(4)}\ngrad contribution=${g.toExponential(4)}`}else{const a=srcStage.activation[t][item.src],active=Math.abs(a)>D.spikeThreshold,routed=active?a*weight:0,r=Math.min(1,Math.abs(routed)/edgeMax);item.line.setAttribute("stroke",active?routeColor(routed):"#aaa");item.line.setAttribute("stroke-width",active?.35+4.5*r:.15);item.line.setAttribute("stroke-opacity",active?.08+.9*r:.015);item.title.textContent=`${edge.name}: ${item.src} → ${item.dst}\nmodule=${edge.module}\nsource activation=${a.toExponential(4)}\nspike active=${active}\nweight=${weight.toExponential(4)}\nrouted signal=${routed.toExponential(4)}`}}}
-for(let s=0;s<nStages;s++){const grads=D.stages[s].gradient[t],acts=D.stages[s].activation[t],m=Math.max(...grads.map(Math.abs),1e-12);for(let i=0;i<D.stages[s].size;i++){const g=grads[i],a=acts[i];nodes[s][i].circle.setAttribute("fill",gradientMode?nodeFill(g,m):spikeNodeFill(a,D.spikeThreshold));let extra="";if(D.stages[s].decay[i]!==null)extra+=`\ndecay β=${D.stages[s].decay[i]}`;if(D.stages[s].threshold[i]!==null)extra+=`\nthreshold θ=${D.stages[s].threshold[i]}`;if(D.stages[s].neuronModule)extra+=`\nneuron=${D.stages[s].neuronModule}`;if(s===nStages-1&&i<D.target[t].length)extra+=`\ntarget=${D.target[t][i].toFixed(4)}`;nodes[s][i].title.textContent=gradientMode?`${D.stages[s].name} ${i}\nactivation=${a.toFixed(4)}\ngrad=${g.toExponential(4)}${extra}`:`${D.stages[s].name} ${i}\nactivation=${a.toFixed(4)}\nspike active=${Math.abs(a)>D.spikeThreshold}${extra}`}}
-currentLoss.textContent=D.loss[t].toExponential(6);currentDensity.textContent=(100*D.spikeDensity[t]).toFixed(2)+"%";updateLegend()}
-const lossSvg=document.getElementById("lossPlot"),densitySvg=document.getElementById("densityPlot"),PW=680,PH=165,PL=55,PR=14,PT=12,PB=31;function px(t){return PL+(PW-PL-PR)*(D.timesteps===1?0:t/(D.timesteps-1))}
-function drawSeries(svg,values,yMin,yMax,formatY){const span=Math.max(yMax-yMin,1e-12),py=v=>PT+(PH-PT-PB)*(1-(v-yMin)/span);svg.appendChild(svgEl("line",{x1:PL,y1:PH-PB,x2:PW-PR,y2:PH-PB,stroke:"#444"}));svg.appendChild(svgEl("line",{x1:PL,y1:PT,x2:PL,y2:PH-PB,stroke:"#444"}));let d="";for(let t=0;t<D.timesteps;t++)d+=`${t===0?"M":"L"}${px(t)},${py(values[t])} `;svg.appendChild(svgEl("path",{d,fill:"none",stroke:"#222","stroke-width":"2"}));const marker=svgEl("circle",{cx:px(0),cy:py(values[0]),r:4.5,fill:"#d62728"});svg.appendChild(marker);const xlab=svgEl("text",{x:PW/2,y:PH-7,"text-anchor":"middle","font-size":"11"});xlab.textContent="Timestep";svg.appendChild(xlab);const top=svgEl("text",{x:3,y:PT+5,"font-size":"9"});top.textContent=formatY(yMax);svg.appendChild(top);const bot=svgEl("text",{x:3,y:PH-PB,"font-size":"9"});bot.textContent=formatY(yMin);svg.appendChild(bot);return{marker,py}}
-const maxLoss=Math.max(...D.loss,1e-12),minLoss=Math.min(...D.loss),lossSeries=drawSeries(lossSvg,D.loss,minLoss,maxLoss,v=>v.toExponential(2)),densitySeries=drawSeries(densitySvg,D.spikeDensity,0,1,v=>(100*v).toFixed(0)+"%");
-
-const inputRasterCanvas=document.getElementById("inputRaster"),outputRasterCanvas=document.getElementById("outputRaster");
-
-function buildRaster(values){
-    const W=1400,H=250,L=48,R=12,T=10,B=28,plotW=W-L-R,plotH=H-T-B;
-    const nT=values.length,nC=values[0].length;
-    const base=document.createElement("canvas");
-    base.width=W;base.height=H;
-    const ctx=base.getContext("2d");
-
-    ctx.fillStyle="#fff";ctx.fillRect(0,0,W,H);
-
-    let minV=Infinity,maxV=-Infinity,maxAbs=0;
-    for(let t=0;t<nT;t++)for(let c=0;c<nC;c++){
-        const v=values[t][c];
-        minV=Math.min(minV,v);maxV=Math.max(maxV,v);maxAbs=Math.max(maxAbs,Math.abs(v));
-    }
-
-    const unitRange=minV>=0&&maxV<=1;
-    const cellW=plotW/nT,cellH=plotH/nC;
-
-    for(let t=0;t<nT;t++)for(let c=0;c<nC;c++){
-        const v=values[t][c];
-        if(unitRange){
-            const q=Math.max(0,Math.min(1,v));
-            const grey=Math.round(255-235*q);
-            ctx.fillStyle=`rgb(${grey},${grey},${grey})`;
-        }else{
-            const q=maxAbs>0?Math.min(1,Math.abs(v)/maxAbs):0;
-            const fade=Math.round(255-200*q);
-            ctx.fillStyle=v>=0?`rgb(255,${fade},${fade})`:`rgb(${fade},${fade},255)`;
+    <meta charset="utf-8">
+    <title>Temporal Gradient Viewer</title>
+    <style>
+        body {
+            font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+            margin: 0;
+            padding: 6px;
+            background: #fafafa;
+            color: #222;
+            overflow-x: hidden
         }
-        ctx.fillRect(L+t*cellW,T+c*cellH,Math.ceil(cellW)+.3,Math.ceil(cellH)+.3);
-    }
 
-    ctx.strokeStyle="#444";ctx.lineWidth=1;
-    ctx.strokeRect(L,T,plotW,plotH);
+        .card {
+            max-width: 1500px;
+            margin: 0 auto 6px;
+            background: white;
+            border: 1px solid #ddd;
+            border-radius: 8px;
+            padding: 6px 10px;
+            box-shadow: 0 1px 3px rgba(0, 0, 0, .04)
+        }
 
-    ctx.fillStyle="#444";ctx.font="10px system-ui";
-    ctx.textAlign="right";ctx.textBaseline="middle";
-    const channelTicks=[0,Math.floor((nC-1)/2),nC-1];
-    for(const c of channelTicks){
-        const y=T+(c+.5)*cellH;
-        ctx.fillText(String(c),L-6,y);
-    }
+        h1 {
+            font-size: 19px;
+            margin: 0
+        }
 
-    ctx.textAlign="center";ctx.textBaseline="top";
-    const timeTicks=[0,Math.floor((nT-1)/4),Math.floor((nT-1)/2),Math.floor(3*(nT-1)/4),nT-1];
-    for(const t of timeTicks){
-        const x=L+(t+.5)*cellW;
-        ctx.fillText(String(t),x,T+plotH+6);
-    }
+        h2 {
+            font-size: 15px;
+            margin: 0
+        }
 
-    ctx.save();
-    ctx.translate(11,T+plotH/2);
-    ctx.rotate(-Math.PI/2);
-    ctx.textAlign="center";ctx.textBaseline="top";
-    ctx.fillText("Channel",0,0);
-    ctx.restore();
+        .topline {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 10px;
+            margin-bottom: 2px
+        }
 
-    ctx.textAlign="center";ctx.textBaseline="top";
-    ctx.fillText("Timestep",L+plotW/2,H-13);
+        .controls {
+            display: grid;
+            grid-template-columns: minmax(240px, 1fr) auto auto auto auto;
+            gap: 7px;
+            align-items: center;
+            margin: 2px 0
+        }
 
-    return{base,L,T,plotW,plotH,nT};
-}
+        input[type=range] {
+            width: 100%
+        }
 
-const inputRasterInfo=buildRaster(D.inputRaster),outputRasterInfo=buildRaster(D.outputRaster);
+        select,
+        input[type=number] {
+            font-size: 11px;
+            padding: 1px 3px
+        }
 
-function drawRaster(canvas,info,t){
-    const ctx=canvas.getContext("2d");
-    ctx.clearRect(0,0,canvas.width,canvas.height);
-    ctx.drawImage(info.base,0,0);
-    const x=info.L+info.plotW*(info.nT===1?0.5:(t+.5)/info.nT);
-    ctx.strokeStyle="#d62728";ctx.lineWidth=2;
-    ctx.beginPath();ctx.moveTo(x,info.T);ctx.lineTo(x,info.T+info.plotH);ctx.stroke();
-}
+        svg {
+            width: 100%;
+            height: auto;
+            background: white;
+            display: block
+        }
 
-function update(t){t=Math.max(0,Math.min(D.timesteps-1,Number(t)));slider.value=t;number.value=t;updateNetwork(t);lossSeries.marker.setAttribute("cx",px(t));lossSeries.marker.setAttribute("cy",lossSeries.py(D.loss[t]));densitySeries.marker.setAttribute("cx",px(t));densitySeries.marker.setAttribute("cy",densitySeries.py(D.spikeDensity[t]));drawRaster(inputRasterCanvas,inputRasterInfo,t);drawRaster(outputRasterCanvas,outputRasterInfo,t)}slider.addEventListener("input",()=>update(slider.value));number.addEventListener("change",()=>update(number.value));viewMode.addEventListener("change",()=>update(slider.value));scaleMode.addEventListener("change",()=>update(slider.value));gradScaleMode.addEventListener("change",()=>update(slider.value));update(0);
-</script></body></html>'''
+        .edge {
+            fill: none;
+            stroke-linecap: round;
+            pointer-events: stroke
+        }
+
+        .node {
+            stroke: #333;
+            stroke-width: 1
+        }
+
+        .node-label {
+            font-size: 9px;
+            dominant-baseline: middle
+        }
+
+        .param-label {
+            font-size: 7px;
+            fill: #555;
+            dominant-baseline: middle
+        }
+
+        .layer-label {
+            font-size: 13px;
+            font-weight: 600;
+            text-anchor: middle
+        }
+
+        .small {
+            font-size: 10px;
+            color: #666
+        }
+
+        .metric {
+            font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace
+        }
+
+        .legend {
+            display: flex;
+            gap: 10px;
+            align-items: center;
+            flex-wrap: wrap;
+            margin: 1px 0;
+            font-size: 10px
+        }
+
+        .swatch {
+            width: 16px;
+            height: 3px;
+            display: inline-block;
+            vertical-align: middle;
+            margin-right: 3px
+        }
+
+        #network {
+            max-height: 57vh
+        }
+
+        .plot-row {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 6px;
+            max-width: 1500px;
+            margin: 0 auto
+        }
+
+        .plot-row .card {
+            margin: 0
+        }
+
+        #lossPlot,
+        #densityPlot {
+            max-height: 16vh
+        }
+
+        .raster-card {
+            max-width: 1500px
+        }
+
+        .raster-wrap {
+            width: 100%;
+            overflow-x: auto
+        }
+
+        .raster {
+            width: 100%;
+            height: auto;
+            display: block;
+            border: 1px solid #ddd;
+            background: white;
+            image-rendering: pixelated
+        }
+
+        @media(max-width:900px) {
+            .plot-row {
+                grid-template-columns: 1fr
+            }
+
+            #network {
+                max-height: 48vh
+            }
+        }
+    </style>
+</head>
+
+<body>
+    <div class="card">
+        <div class="topline">
+            <h1>Temporal Gradient Viewer</h1>
+            <div class="small">Structure: <span id="structureText"></span> · edge width/opacity = per-timestep
+                contribution to full-sample BPTT gradient</div>
+        </div>
+        <div class="controls"><input id="timeSlider" type="range" min="0" max="0" value="0" step="1"><label>Timestep
+                <input id="timeNumber" type="number" min="0" value="0" style="width:68px"></label><label>View <select
+                    id="viewMode">
+                    <option value="gradient">Gradients</option>
+                    <option value="spike">Spike routing</option>
+                </select></label><label>Normalise <select id="scaleMode">
+                    <option value="current">Current</option>
+                    <option value="global">Global</option>
+                </select></label><label>Gradient scale <select id="gradScaleMode">
+                    <option value="linear">Linear</option>
+                    <option value="log">Logarithmic</option>
+                </select></label></div>
+        <div class="legend"><span id="legendPositive"><span class="swatch" id="swatchPositive"
+                    style="background:#d62728"></span><span id="positiveLabel">positive gradient</span></span><span
+                id="legendNegative"><span class="swatch" id="swatchNegative" style="background:#1f77b4"></span><span
+                    id="negativeLabel">negative gradient</span></span><span>Loss: <span id="currentLoss"
+                    class="metric"></span></span><span>Latent spike density: <span id="currentDensity"
+                    class="metric"></span></span><span>Latent stage: <span id="latentStage"
+                    class="metric"></span></span><span>Loss mode: <span id="lossMode" class="metric"></span></span>
+        </div>
+        <svg id="network" viewBox="0 0 1400 520"></svg>
+    </div>
+    <div class="plot-row">
+        <div class="card">
+            <div class="topline">
+                <h2>Loss per timestep</h2>
+                <div class="small">Marker follows timestep</div>
+            </div><svg id="lossPlot" viewBox="0 0 680 165"></svg>
+        </div>
+        <div class="card">
+            <div class="topline">
+                <h2>Latent spike density</h2>
+                <div class="small">Fraction above spike threshold</div>
+            </div><svg id="densityPlot" viewBox="0 0 680 165"></svg>
+        </div>
+    </div>
+    <div class="card raster-card">
+        <div class="topline">
+            <h2>Input</h2>
+            <div class="small">Channel × timestep · red line follows selected timestep</div>
+        </div>
+        <div class="raster-wrap"><canvas id="inputRaster" class="raster" width="1400" height="250"></canvas></div>
+    </div>
+    <div class="card raster-card">
+        <div class="topline">
+            <h2>Reconstructed output</h2>
+            <div class="small">Channel × timestep · red line follows selected timestep</div>
+        </div>
+        <div class="raster-wrap"><canvas id="outputRaster" class="raster" width="1400" height="250"></canvas></div>
+    </div>
+    <script>
+        const trace = __DATA__;
+        const ns = "http://www.w3.org/2000/svg";
+        const network = document.getElementById("network");
+        const slider = document.getElementById("timeSlider");
+        const number = document.getElementById("timeNumber");
+        const currentLoss = document.getElementById("currentLoss");
+        const currentDensity = document.getElementById("currentDensity");
+        const lossMode = document.getElementById("lossMode");
+        const viewMode = document.getElementById("viewMode");
+        const scaleMode = document.getElementById("scaleMode");
+        const gradScaleMode = document.getElementById("gradScaleMode");
+        const swatchPositive = document.getElementById("swatchPositive");
+        const swatchNegative = document.getElementById("swatchNegative");
+        const positiveLabel = document.getElementById("positiveLabel");
+        const negativeLabel = document.getElementById("negativeLabel");
+        document.getElementById("structureText").textContent = trace.structureText;
+        document.getElementById("latentStage").textContent = `${trace.latentStage}: ${trace.stages[trace.latentStage].name}`;
+        slider.max = trace.timesteps - 1;
+        number.max = trace.timesteps - 1;
+        lossMode.textContent = trace.lossMode;
+
+        function svgEl(name, attrs = {}) {
+            const el = document.createElementNS(ns, name);
+            for (const [k, v] of Object.entries(attrs))
+                el.setAttribute(k, v);
+            return el;
+        }
+        function yPositions(count, top = 40, bottom = 492) {
+            if (count === 1)
+                return [(top + bottom) / 2];
+            const step = (bottom - top) / (count - 1);
+            return Array.from({ length: count }, (_, i) => top + i * step);
+        }
+
+        const nStages = trace.stages.length;
+        const left = 72;
+        const right = 1328;
+        const xStep = nStages === 1 ? 0 : (right - left) / (nStages - 1);
+        const stagePos = [];
+        const nodes = [];
+        const edgeLines = [];
+        for (let s = 0; s < nStages; s++) {
+            const x = left + s * xStep;
+            const ys = yPositions(trace.stages[s].size);
+            stagePos.push(ys.map(y => ({ x, y })));
+            const label = svgEl("text", { x: x, y: 22, class: "layer-label" });
+            label.textContent = `${trace.stages[s].name} (${trace.stages[s].size})`;
+            network.appendChild(label);
+            nodes.push([]);
+        }
+        for (let e = 0; e < trace.edges.length; e++) {
+            const edge = trace.edges[e];
+            const lines = [];
+            for (let dst = 0; dst < trace.stages[edge.dst].size; dst++)
+                for (let src = 0; src < trace.stages[edge.src].size; src++) {
+                    const a = stagePos[edge.src][src];
+                    const b = stagePos[edge.dst][dst];
+                    const line = svgEl("line", { x1: a.x + 9, y1: a.y, x2: b.x - 9, y2: b.y, class: "edge" });
+                    const title = svgEl("title");
+                    line.appendChild(title);
+                    network.appendChild(line);
+                    lines.push({ line, title, src, dst });
+                }
+            edgeLines.push(lines);
+        }
+        function fmtParam(v) {
+            if (v === null || v === undefined)
+                return null;
+            const a = Math.abs(v);
+            if ((a !== 0 && a < .001) || a >= 100)
+                return v.toExponential(1);
+            return Number(v.toFixed(3)).toString();
+        }
+        function addNode(p, label, side, decay, threshold) {
+            const g = svgEl("g");
+            const c = svgEl("circle", { cx: p.x, cy: p.y, r: 8, class: "node", fill: "#eee" });
+            const title = svgEl("title");
+            c.appendChild(title);
+            g.appendChild(c);
+            const anchor = side === "left" ? "end" : "start";
+            const x = side === "left" ? p.x - 12 : p.x + 12;
+            const hasParams = decay !== null || threshold !== null;
+            const tx = svgEl("text", { x: x, y: hasParams ? p.y - 3 : p.y, "text-anchor": anchor, class: "node-label" });
+            tx.textContent = label;
+            g.appendChild(tx);
+            let paramText = null;
+            if (hasParams) {
+                paramText = svgEl("text", { x: x, y: p.y + 5.5, "text-anchor": anchor, class: "param-label" });
+                const parts = [];
+                if (decay !== null)
+                    parts.push(`β=${fmtParam(decay)}`);
+                if (threshold !== null)
+                    parts.push(`θ=${fmtParam(threshold)}`);
+                paramText.textContent = parts.join("  ");
+                g.appendChild(paramText);
+            }
+            network.appendChild(g);
+            return { circle: c, title, paramText };
+        }
+        for (let s = 0; s < nStages; s++)
+            for (let i = 0; i < trace.stages[s].size; i++) {
+                const side = s === 0 ? "left" : "right";
+                const decay = trace.stages[s].decay[i];
+                const threshold = trace.stages[s].threshold[i];
+                const id = trace.stages[s].nodeIndices?.[i] ?? i;
+                nodes[s].push(addNode(stagePos[s][i], `${s === 0 ? "I" : s === nStages - 1 ? "O" : "N"}${id}`, side, decay, threshold));
+            }
+
+        let globalGradMax = 0;
+        for (const edge of trace.edges)
+            for (let t = 0; t < trace.timesteps; t++)
+                for (let dst = 0; dst < edge.grad[t].length; dst++)
+                    for (let src = 0; src < edge.grad[t][dst].length; src++)
+                        globalGradMax = Math.max(globalGradMax, Math.abs(edge.grad[t][dst][src]));
+        if (globalGradMax === 0)
+            globalGradMax = 1;
+        let globalRouteMax = 0;
+        for (let e = 0; e < trace.edges.length; e++) {
+            const edge = trace.edges[e];
+            const srcStage = trace.stages[edge.src];
+            for (let t = 0; t < trace.timesteps; t++)
+                for (let src = 0; src < srcStage.size; src++) {
+                    const a = srcStage.activation[t][src];
+                    if (Math.abs(a) > trace.spikeThreshold)
+                        for (let dst = 0; dst < trace.stages[edge.dst].size; dst++)
+                            globalRouteMax = Math.max(globalRouteMax, Math.abs(a * edge.weight[dst][src]));
+                }
+        }
+        if (globalRouteMax === 0)
+            globalRouteMax = 1;
+
+        function gradColor(v) {
+            return v > 0 ? "#d62728" : v < 0 ? "#1f77b4" : "#aaa";
+        }
+        function routeColor(v) {
+            return v > 0 ? "#2ca02c" : v < 0 ? "#9467bd" : "#aaa";
+        }
+        function gradientRatio(v, m) {
+            if (m <= 0)
+                return 0;
+            const q = Math.min(1, Math.abs(v) / m);
+            if (gradScaleMode.value === "log")
+                return Math.log1p(999999 * q) / Math.log(1000000);
+            return q;
+        }
+        function nodeFill(v, m) {
+            const r = gradientRatio(v, m);
+            const a = .12 + .78 * r;
+            return v >= 0 ? `rgba(214,39,40,${a})` : `rgba(31,119,180,${a})`;
+        }
+        function spikeNodeFill(a, threshold) {
+            const active = Math.abs(a) > threshold;
+            return active ? "rgba(44,160,44,.88)" : "rgba(180,180,180,.18)";
+        }
+        function currentGradMax(t) {
+            let m = 0;
+            for (const edge of trace.edges)
+                for (let dst = 0; dst < edge.grad[t].length; dst++)
+                    for (let src = 0; src < edge.grad[t][dst].length; src++)
+                        m = Math.max(m, Math.abs(edge.grad[t][dst][src]));
+            return m || 1;
+        }
+        function currentRouteMax(t) {
+            let m = 0;
+            for (let e = 0; e < trace.edges.length; e++) {
+                const edge = trace.edges[e];
+                const srcStage = trace.stages[edge.src];
+                for (let src = 0; src < srcStage.size; src++) {
+                    const a = srcStage.activation[t][src];
+                    if (Math.abs(a) > trace.spikeThreshold)
+                        for (let dst = 0; dst < trace.stages[edge.dst].size; dst++)
+                            m = Math.max(m, Math.abs(a * edge.weight[dst][src]));
+                }
+            }
+            return m || 1;
+        }
+        function updateLegend() {
+            if (viewMode.value === "gradient") {
+                swatchPositive.style.background = "#d62728";
+                swatchNegative.style.background = "#1f77b4";
+                positiveLabel.textContent = "positive gradient";
+                negativeLabel.textContent = "negative gradient";
+            }
+            else {
+                swatchPositive.style.background = "#2ca02c";
+                swatchNegative.style.background = "#9467bd";
+                positiveLabel.textContent = "positive routed signal";
+                negativeLabel.textContent = "negative routed signal";
+            }
+        }
+
+        function updateNetwork(t) {
+            const gradientMode = viewMode.value === "gradient";
+            const edgeMax = gradientMode ? (scaleMode.value === "global" ? globalGradMax : currentGradMax(t)) : (scaleMode.value === "global" ? globalRouteMax : currentRouteMax(t));
+            for (let e = 0; e < trace.edges.length; e++) {
+                const edge = trace.edges[e];
+                const srcStage = trace.stages[edge.src];
+                for (const item of edgeLines[e]) {
+                    const weight = edge.weight[item.dst][item.src];
+                    if (gradientMode) {
+                        const g = edge.grad[t][item.dst][item.src];
+                        const r = gradientRatio(g, edgeMax);
+                        item.line.setAttribute("stroke", gradColor(g));
+                        item.line.setAttribute("stroke-width", .2 + 4.5 * r);
+                        item.line.setAttribute("stroke-opacity", .025 + .94 * r);
+                        item.title.textContent = `${edge.name}: ${item.src} → ${item.dst}\nmodule=${edge.module}\nweight=${weight.toExponential(4)}\ngrad contribution=${g.toExponential(4)}`;
+                    }
+                    else {
+                        const a = srcStage.activation[t][item.src];
+                        const active = Math.abs(a) > trace.spikeThreshold;
+                        const routed = active ? a * weight : 0;
+                        const r = Math.min(1, Math.abs(routed) / edgeMax);
+                        item.line.setAttribute("stroke", active ? routeColor(routed) : "#aaa");
+                        item.line.setAttribute("stroke-width", active ? .35 + 4.5 * r : .15);
+                        item.line.setAttribute("stroke-opacity", active ? .08 + .9 * r : .015);
+                        item.title.textContent = `${edge.name}: ${item.src} → ${item.dst}\nmodule=${edge.module}\nsource activation=${a.toExponential(4)}\nspike active=${active}\nweight=${weight.toExponential(4)}\nrouted signal=${routed.toExponential(4)}`;
+                    }
+                }
+            }
+            for (let s = 0; s < nStages; s++) {
+                const grads = trace.stages[s].gradient[t];
+                const acts = trace.stages[s].activation[t];
+                const m = Math.max(...grads.map(Math.abs), 1e-12);
+                for (let i = 0; i < trace.stages[s].size; i++) {
+                    const g = grads[i];
+                    const a = acts[i];
+                    nodes[s][i].circle.setAttribute("fill", gradientMode ? nodeFill(g, m) : spikeNodeFill(a, trace.spikeThreshold));
+                    let extra = "";
+                    if (trace.stages[s].decay[i] !== null)
+                        extra += `\ndecay β=${trace.stages[s].decay[i]}`;
+                    if (trace.stages[s].threshold[i] !== null)
+                        extra += `\nthreshold θ=${trace.stages[s].threshold[i]}`;
+                    if (trace.stages[s].neuronModule)
+                        extra += `\nneuron=${trace.stages[s].neuronModule}`;
+                    if (s === nStages - 1 && i < trace.target[t].length)
+                        extra += `\ntarget=${trace.target[t][i].toFixed(4)}`;
+                    nodes[s][i].title.textContent = gradientMode ? `${trace.stages[s].name} ${i}\nactivation=${a.toFixed(4)}\ngrad=${g.toExponential(4)}${extra}` : `${trace.stages[s].name} ${i}\nactivation=${a.toFixed(4)}\nspike active=${Math.abs(a) > trace.spikeThreshold}${extra}`;
+                }
+            }
+            currentLoss.textContent = trace.loss[t].toExponential(6);
+            currentDensity.textContent = (100 * trace.spikeDensity[t]).toFixed(2) + "%";
+            updateLegend();
+        }
+
+        const lossSvg = document.getElementById("lossPlot");
+        const densitySvg = document.getElementById("densityPlot");
+        const PW = 680;
+        const PH = 165;
+        const PL = 55;
+        const PR = 14;
+        const PT = 12;
+        const PB = 31;
+        function px(t) {
+            return PL + (PW - PL - PR) * (trace.timesteps === 1 ? 0 : t / (trace.timesteps - 1));
+        }
+        function drawSeries(svg, values, yMin, yMax, formatY) {
+            const span = Math.max(yMax - yMin, 1e-12);
+            const py = v => PT + (PH - PT - PB) * (1 - (v - yMin) / span);
+            svg.appendChild(svgEl("line", { x1: PL, y1: PH - PB, x2: PW - PR, y2: PH - PB, stroke: "#444" }));
+            svg.appendChild(svgEl("line", { x1: PL, y1: PT, x2: PL, y2: PH - PB, stroke: "#444" }));
+            let d = "";
+            for (let t = 0; t < trace.timesteps; t++)
+                d += `${t === 0 ? "M" : "L"}${px(t)},${py(values[t])} `;
+            svg.appendChild(svgEl("path", { d, fill: "none", stroke: "#222", "stroke-width": "2" }));
+            const marker = svgEl("circle", { cx: px(0), cy: py(values[0]), r: 4.5, fill: "#d62728" });
+            svg.appendChild(marker);
+            const xlab = svgEl("text", { x: PW / 2, y: PH - 7, "text-anchor": "middle", "font-size": "11" });
+            xlab.textContent = "Timestep";
+            svg.appendChild(xlab);
+            const top = svgEl("text", { x: 3, y: PT + 5, "font-size": "9" });
+            top.textContent = formatY(yMax);
+            svg.appendChild(top);
+            const bot = svgEl("text", { x: 3, y: PH - PB, "font-size": "9" });
+            bot.textContent = formatY(yMin);
+            svg.appendChild(bot);
+            return { marker, py };
+        }
+        const maxLoss = Math.max(...trace.loss, 1e-12);
+        const minLoss = Math.min(...trace.loss);
+        const lossSeries = drawSeries(lossSvg, trace.loss, minLoss, maxLoss, v => v.toExponential(2));
+        const densitySeries = drawSeries(densitySvg, trace.spikeDensity, 0, 1, v => (100 * v).toFixed(0) + "%");
+        const inputRasterCanvas = document.getElementById("inputRaster");
+        const outputRasterCanvas = document.getElementById("outputRaster");
+
+        function buildRaster(values) {
+            const W = 1400;
+            const H = 250;
+            const L = 48;
+            const R = 12;
+            const T = 10;
+            const B = 28;
+            const plotW = W - L - R;
+            const plotH = H - T - B;
+            const nT = values.length;
+            const nC = values[0].length;
+            const base = document.createElement("canvas");
+            base.width = W;
+            base.height = H;
+            const ctx = base.getContext("2d");
+            ctx.fillStyle = "#fff";
+            ctx.fillRect(0, 0, W, H);
+            let minV = Infinity;
+            let maxV = -Infinity;
+            let maxAbs = 0;
+            for (let t = 0; t < nT; t++)
+                for (let c = 0; c < nC; c++) {
+                    const v = values[t][c];
+                    minV = Math.min(minV, v);
+                    maxV = Math.max(maxV, v);
+                    maxAbs = Math.max(maxAbs, Math.abs(v));
+                }
+            const unitRange = minV >= 0 && maxV <= 1;
+            const cellW = plotW / nT;
+            const cellH = plotH / nC;
+            for (let t = 0; t < nT; t++)
+                for (let c = 0; c < nC; c++) {
+                    const v = values[t][c];
+                    if (unitRange) {
+                        const q = Math.max(0, Math.min(1, v));
+                        const grey = Math.round(255 - 235 * q);
+                        ctx.fillStyle = `rgb(${grey},${grey},${grey})`;
+                    }
+                    else {
+                        const q = maxAbs > 0 ? Math.min(1, Math.abs(v) / maxAbs) : 0;
+                        const fade = Math.round(255 - 200 * q);
+                        ctx.fillStyle = v >= 0 ? `rgb(255,${fade},${fade})` : `rgb(${fade},${fade},255)`;
+                    }
+                    ctx.fillRect(L + t * cellW, T + c * cellH, Math.ceil(cellW) + .3, Math.ceil(cellH) + .3);
+                }
+            ctx.strokeStyle = "#444";
+            ctx.lineWidth = 1;
+            ctx.strokeRect(L, T, plotW, plotH);
+            ctx.fillStyle = "#444";
+            ctx.font = "10px system-ui";
+            ctx.textAlign = "right";
+            ctx.textBaseline = "middle";
+            const channelTicks = [0, Math.floor((nC - 1) / 2), nC - 1];
+            for (const c of channelTicks) {
+                const y = T + (c + .5) * cellH;
+                ctx.fillText(String(c), L - 6, y);
+            }
+            ctx.textAlign = "center";
+            ctx.textBaseline = "top";
+            const timeTicks = [0, Math.floor((nT - 1) / 4), Math.floor((nT - 1) / 2), Math.floor(3 * (nT - 1) / 4), nT - 1];
+            for (const t of timeTicks) {
+                const x = L + (t + .5) * cellW;
+                ctx.fillText(String(t), x, T + plotH + 6);
+            }
+            ctx.save();
+            ctx.translate(11, T + plotH / 2);
+            ctx.rotate(-Math.PI / 2);
+            ctx.textAlign = "center";
+            ctx.textBaseline = "top";
+            ctx.fillText("Channel", 0, 0);
+            ctx.restore();
+            ctx.textAlign = "center";
+            ctx.textBaseline = "top";
+            ctx.fillText("Timestep", L + plotW / 2, H - 13);
+            return { base, L, T, plotW, plotH, nT };
+        }
+        const inputRasterInfo = buildRaster(trace.inputRaster);
+        const outputRasterInfo = buildRaster(trace.outputRaster);
+        function drawRaster(canvas, info, t) {
+            const ctx = canvas.getContext("2d");
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            ctx.drawImage(info.base, 0, 0);
+            const x = info.L + info.plotW * (info.nT === 1 ? 0.5 : (t + .5) / info.nT);
+            ctx.strokeStyle = "#d62728";
+            ctx.lineWidth = 2;
+            ctx.beginPath();
+            ctx.moveTo(x, info.T);
+            ctx.lineTo(x, info.T + info.plotH);
+            ctx.stroke();
+        }
+
+        function update(t) {
+            t = Math.max(0, Math.min(trace.timesteps - 1, Number(t)));
+            slider.value = t;
+            number.value = t;
+            updateNetwork(t);
+            lossSeries.marker.setAttribute("cx", px(t));
+            lossSeries.marker.setAttribute("cy", lossSeries.py(trace.loss[t]));
+            densitySeries.marker.setAttribute("cx", px(t));
+            densitySeries.marker.setAttribute("cy", densitySeries.py(trace.spikeDensity[t]));
+            drawRaster(inputRasterCanvas, inputRasterInfo, t);
+            drawRaster(outputRasterCanvas, outputRasterInfo, t);
+        }
+        slider.addEventListener("input", () => update(slider.value));
+        number.addEventListener("change", () => update(number.value));
+        viewMode.addEventListener("change", () => update(slider.value));
+        scaleMode.addEventListener("change", () => update(slider.value));
+        gradScaleMode.addEventListener("change", () => update(slider.value));
+        update(0);
+    </script>
+</body>
+</html>'''
 
     html = html.replace("__DATA__", json.dumps(data, separators=(",", ":")))
     Path(html_path).write_text(html, encoding="utf-8")
 
 
-def export_gradient_viewer(model, sample, output_dir="gradient_trace", loss_mode="mse", loss_scale=1.0, tau=10.0, device=None, structure=None):
+def export_gradient_viewer(model, sample, output_dir="gradient_trace", loss_mode="mse", loss_scale=1.0, tau=10.0, device=None, structure=None, *, objective=None, max_nodes=None):
     """
     Export an interactive HTML gradient viewer for a temporal network.
 
@@ -993,6 +1505,8 @@ def export_gradient_viewer(model, sample, output_dir="gradient_trace", loss_mode
     )
 
     structure = _normalise_structure(model, structure)
+    if max_nodes is not None and (max_nodes < 1 or structure["graph_mode"] != "chain"):
+        raise ValueError("max_nodes must be positive and requires a chain model")
     candidate_layers = structure["layers"]
 
     was_training = model.training
@@ -1021,7 +1535,7 @@ def export_gradient_viewer(model, sample, output_dir="gradient_trace", loss_mode
         )
 
     timestep_losses = _loss_per_timestep(outputs, target, loss_mode=loss_mode, loss_scale=loss_scale, tau=tau)
-    total_loss = timestep_losses.mean()
+    total_loss = timestep_losses.mean() if objective is None else objective(outputs, target)
     total_loss.backward()
 
     if structure.get("graph_mode") == "unet":
@@ -1039,12 +1553,25 @@ def export_gradient_viewer(model, sample, output_dir="gradient_trace", loss_mode
             })
 
         stage_data = _attach_neuron_metadata(model, layer_specs, stage_data)
-        edge_data = _edge_gradient_contributions(model, layer_specs, recorder)
+        node_indices = None
+        if max_nodes is not None:
+            node_indices = [stage["gradient"].abs().mean(dim=1).topk(
+                min(max_nodes, stage["gradient"].size(0))).indices.sort().values for stage in stage_data]
+        edge_data = _edge_gradient_contributions(model, layer_specs, recorder, node_indices)
 
     losses_cpu = timestep_losses.detach().cpu()
     target_cpu = target.detach().cpu()
     latent_cpu = stage_data[latent_stage]["activation"]
     spike_density_cpu = _spike_density_per_timestep(latent_cpu, threshold=float(structure.get("spike_threshold", 0.5)))
+    if max_nodes is not None:
+        target_cpu = target_cpu[:, node_indices[-1], :]
+        for stage, indices in zip(stage_data, node_indices):
+            stage["node_indices"] = indices.tolist()
+            for key in ("activation", "gradient"):
+                stage[key] = stage[key][indices]
+            for key in ("decay", "threshold"):
+                if key in stage:
+                    stage[key] = [stage[key][index] for index in stage["node_indices"]]
 
     structure_info = {
         "stages": [{
@@ -1054,17 +1581,23 @@ def export_gradient_viewer(model, sample, output_dir="gradient_trace", loss_mode
             "neuron_module": stage.get("neuron_module"),
             "decay": stage.get("decay"),
             "threshold": stage.get("threshold"),
+            "node_indices": stage.get("node_indices"),
         } for i, stage in enumerate(stage_data)],
         "edges": [{"index": i, "name": edge["name"], "module": edge["module"], "src": edge.get("src", i), "dst": edge.get("dst", i + 1)} for i, edge in enumerate(edge_data)],
         "latent_stage": latent_stage,
         "spike_threshold": float(structure.get("spike_threshold", 0.5)),
         "loss_mode": loss_mode,
+        "backward_objective": structure.get("objective_name", loss_mode),
+        "objective_value": total_loss.detach().item(),
+        "sample": structure.get("sample_metadata"),
     }
 
     csv_paths = _write_csvs(output_dir, losses_cpu, spike_density_cpu, stage_data, edge_data, target_cpu, latent_stage, structure_info)
 
     html_path = output_dir / "gradient_viewer.html"
-    _make_html(html_path, losses_cpu, spike_density_cpu, stage_data, edge_data, target_cpu, latent_stage, loss_mode, spike_threshold=float(structure.get("spike_threshold", 0.5)))
+    loss_label = (f"{loss_mode} per bin · gradients: {structure.get('objective_name', 'custom objective')}"
+                  if objective is not None else loss_mode)
+    _make_html(html_path, losses_cpu, spike_density_cpu, stage_data, edge_data, target_cpu, latent_stage, loss_label, spike_threshold=float(structure.get("spike_threshold", 0.5)))
 
     model.zero_grad(set_to_none=True)
     model.train(was_training)

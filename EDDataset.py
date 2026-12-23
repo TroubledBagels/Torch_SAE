@@ -35,24 +35,32 @@ def load_audio(path):
 
 
 def exp_filter(spikes: torch.Tensor, tau: float, dt: float = 1.0):
-    B, T = spikes.shape
+    """Apply a causal exponential filter to each row of a spike sequence."""
+    batch_size, time_bins = spikes.shape
+    decay = torch.exp(torch.tensor(-dt / tau, device=spikes.device, dtype=spikes.dtype))
+    filtered = torch.zeros_like(spikes)
+    trace = torch.zeros(batch_size, device=spikes.device, dtype=spikes.dtype)
+    for timestep in range(time_bins):
+        trace = decay * trace + spikes[:, timestep]
+        filtered[:, timestep] = trace
+    return filtered
 
-    alpha = torch.exp(
-        torch.tensor(
-            -dt / tau,
-            device=spikes.device,
-            dtype=spikes.dtype
-        )
-    )
 
-    y = torch.zeros_like(spikes)
-    y_prev = torch.zeros(B, device=spikes.device, dtype=spikes.dtype)
+def _reduce_van_rossum(distance, tau, dt, normalise, reduction):
+    if normalise == "tau":
+        distance = (dt / tau) * distance
+    elif normalise == "dt":
+        distance = dt * distance
+    elif normalise != "none":
+        raise ValueError("normalise must be 'tau', 'dt', or 'none'")
 
-    for t in range(spikes.shape[1]):
-        y_prev = alpha * y_prev + spikes[:, t]
-        y[:, t] = y_prev
-
-    return y
+    if reduction == "mean":
+        return distance.mean()
+    if reduction == "sum":
+        return distance.sum()
+    if reduction == "none":
+        return distance
+    raise ValueError("reduction must be 'mean', 'sum', or 'none'")
 
 
 def van_rossum_3d(
@@ -65,32 +73,13 @@ def van_rossum_3d(
 ) -> torch.Tensor:
     assert spike_pred.shape == spike_target.shape
 
-    B, T, N = spike_pred.shape
+    batch_size, time_bins, channels = spike_pred.shape
+    sequence_shape = (batch_size * channels, time_bins)
+    f_pred = exp_filter(spike_pred.view(sequence_shape), tau, dt).view_as(spike_pred)
+    f_target = exp_filter(spike_target.reshape(sequence_shape), tau, dt).view_as(spike_target)
 
-    f_pred = exp_filter(spike_pred.view(B * N, T), tau, dt).view(B, T, N)
-    # f_target = exp_filter(spike_target.view(B * N, T), tau, dt).view(B, T, N)
-    f_target = exp_filter(spike_target.reshape(B * N, T), tau, dt).view(B, T, N)
-
-    sq = (f_pred - f_target).pow(2)
-    dist = sq.mean(dim=1)
-
-    if normalise == "tau":
-        dist = (dt / tau) * dist
-    elif normalise == "dt":
-        dist = dt * dist
-    elif normalise == "none":
-        pass
-    else:
-        raise ValueError("normalise must be 'tau', 'dt', or 'none'")
-
-    if reduction == 'mean':
-        return dist.mean()
-    elif reduction == 'sum':
-        return dist.sum()
-    elif reduction == 'none':
-        return dist
-    else:
-        raise ValueError("reduction must be 'mean', 'sum', or 'none'")
+    distance = (f_pred - f_target).pow(2).mean(dim=1)
+    return _reduce_van_rossum(distance, tau, dt, normalise, reduction)
 
 
 def van_rossum_loss(
@@ -109,26 +98,8 @@ def van_rossum_loss(
     f_pred = exp_filter(spike_pred, tau, dt)
     f_target = exp_filter(spike_target, tau, dt)
 
-    sq = (f_pred - f_target).pow(2)
-    dist = sq.mean(dim=1)
-
-    if normalise == "tau":
-        dist = (dt / tau) * dist
-    elif normalise == "dt":
-        dist = dt * dist
-    elif normalise == "none":
-        pass
-    else:
-        raise ValueError("normalise must be 'tau', 'dt', or 'none'")
-
-    if reduction == 'mean':
-        return dist.mean()
-    elif reduction == 'sum':
-        return dist.sum()
-    elif reduction == 'none':
-        return dist
-    else:
-        raise ValueError("reduction must be 'mean', 'sum', or 'none'")
+    distance = (f_pred - f_target).pow(2).mean(dim=1)
+    return _reduce_van_rossum(distance, tau, dt, normalise, reduction)
 
 
 class TUTSection(enum.Enum):
@@ -206,7 +177,6 @@ class TUTDataset(Dataset):
             for t in self.transform.transforms:
                 if isinstance(t, torchaudio.transforms.Resample):
                     sr = t.new_freq
-                    # print(f"Resampled to {sr} Hz")
 
         if self.transform:
             waveform = self.transform(waveform)
@@ -237,31 +207,25 @@ def spike_conversion(ann_df, audio, window_length=0.025, hop_length=0.011608, sr
         # Check if either is a NaN
         if pd.isna(onset) or pd.isna(offset):
             continue
-        # print(f"Processing event with onset: {onset}, offset: {offset}")
         onset_frame = int((onset / hop_length))
         offset_frame = int((offset / hop_length))
         # if offset_frame - onset_frame > 150:
         #     continue
-        # print(onset_frame, offset_frame)
         # if offset_frame - onset_frame > 60:
         #     offset_frame = onset_frame + 60  # Limit max duration to 60 frames
         spikes[onset_frame:offset_frame] = 1.0
-        # print(f"Onset: {onset}, Offset: {offset}, Onset frame: {onset_frame}, Offset frame: {offset_frame}")
     return spikes
 
 
 def spike_conversion_s2s(ann_df, audio, sr=16000):
     spikes = torch.zeros((audio.shape[1]))
-    # print(audio.shape)
     for _, row in ann_df.iterrows():
         onset = row['onset']
         offset = row['offset']
-        # print(onset, offset)
         if pd.isna(onset) or pd.isna(offset):
             continue
         onset_sample = int(onset * 200)
         offset_sample = int(offset * 200)
-        # print(onset_sample, offset_sample)
         spikes[onset_sample:offset_sample] = 1.0
     return spikes
 
@@ -315,17 +279,14 @@ class URBANDataset(Dataset):
             for t in self.transform.transforms:
                 if isinstance(t, torchaudio.transforms.Resample):
                     sr = t.new_freq
-                    # print(f"Resampled to {sr} Hz")
 
         if self.transform:
-            # print(waveform.shape)
             if any(isinstance(t, ReshapeTransform) for t in self.transform.transforms):
                 for t in self.transform.transforms:
                     if not isinstance(t, ReshapeTransform):
                         waveform = t(waveform)
             else:
                 waveform = self.transform(waveform)
-            # print(waveform.shape)
 
             # If there is a MelSpectrogram in the transform
             if any(isinstance(t, torchaudio.transforms.MelSpectrogram) for t in self.transform.transforms):
@@ -482,7 +443,6 @@ class DataSEDDataset(Dataset):
 
     def __getitem__(self, idx):
         audio_file = self.file_list[idx]
-        # print(audio_file)
 
         if self.use_torch_audio:
             try:
@@ -539,7 +499,6 @@ class DataSEDDataset(Dataset):
         else:
             spikes = spike_conversion(ann_df, waveform, sr=sr, spectrogram=True if self.transform else False)
 
-        # print(waveform.shape)
 
         return waveform, spikes
 
@@ -597,7 +556,6 @@ class TUT2017Dataset(Dataset):
     def __getitem__(self, idx):
         audio_file = self.file_list[idx]
         ann_df = self.label_df[self.label_df['filename'] == audio_file.name][['onset', 'offset']]
-        # print(audio_file.name)
 
         if self.use_torch_audio:
             try:
@@ -770,8 +728,6 @@ class TUT2017Classes(Dataset):
 
             min_sample = int((ann_df['onset'].min() / hop_length)) - 5
             max_sample = int((ann_df['offset'].max() / hop_length)) + 5
-            # print(ann_df['onset'].min(), ann_df['offset'].min(), sr, hop_length)
-            # print(min_sample, max_sample)
             if min_sample < 0:
                 min_sample = 0
             if max_sample > waveform.shape[0]:
@@ -797,7 +753,6 @@ class TUT2017Classes(Dataset):
         else:
             waveform_2 = waveform
 
-        # print(waveform.shape, waveform_2.shape)
 
         if self.cutting_down:
             waveform_c, onset, offset = cut_to_label(waveform, ann_df, sr)
@@ -808,7 +763,6 @@ class TUT2017Classes(Dataset):
             onset = 1
             offset = 1
 
-        # print(waveform_c.shape, waveform_2_c.shape)
 
         if onset == -1:
             spikes = torch.tensor([3])
@@ -825,12 +779,8 @@ class TUT2017Classes(Dataset):
         # Pad waveform (both sides) to 100 or trim to 100 (from first)
         if self.cutting_down and self.to_100:
             if waveform_c.shape[0] < 100:
-                # print("Padding")
-                # print(waveform_c.shape)
                 diff = 100 - waveform_c.shape[0]
                 each_end = diff // 2
-                # print(onset)
-                # print(each_end)
                 if onset - each_end < 0:
                     onset = each_end
                 if onset - each_end + 100 > waveform.shape[0]:
@@ -841,9 +791,6 @@ class TUT2017Classes(Dataset):
                 # assert waveform_c.shape[0] == 100
                 # assert waveform_2_c.shape[0] == 100
             elif waveform_c.shape[0] > 100:
-                # print("Cutting")
-                # print(waveform_c.shape)
-                # print(onset)
 
                 if onset + 100 > waveform.shape[0]:
                     temp_onset = waveform.shape[0] - 100
@@ -857,7 +804,6 @@ class TUT2017Classes(Dataset):
             if waveform_c.shape[0] != 100:
                 print(onset, offset)
                 print(waveform_c.shape)
-            # print(waveform_c.shape, waveform_2_c.shape)
             assert waveform_2_c.shape[0] == 100
 
         return (waveform_c, waveform_2_c), (spikes, onset, offset)
@@ -954,7 +900,6 @@ class BrownianNoise(Dataset):
         return len(self.file_list)
 
     def __getitem__(self, idx):
-        # print(idx)
         if isinstance(idx, slice):
             return [self[i] for i in range(*idx.indices(len(self)))]
         audio_path = self.file_list[idx]
@@ -1015,4 +960,3 @@ if __name__ == "__main__":
     for i in range(len(inputs)):
         plt.imshow(inputs[i].T)
         plt.show()
-

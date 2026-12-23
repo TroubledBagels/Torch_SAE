@@ -1,23 +1,24 @@
-import torch
-from torch.utils.data import Dataset
-import h5py
-import numpy as np
+"""In-memory SHD dataset for channel-first spiking models."""
+
 import math
 
+import h5py
+import numpy as np
+import torch
+from torch.utils.data import Dataset
+
+
 class SHDDataset(Dataset):
+    """Bin event timestamps in seconds and return float rasters with labels."""
+
     def __init__(self, root, transform=None, train=True, t_bin_size=0.001, transpose=True, device='cpu'):
         super(SHDDataset, self).__init__()
         self.root = root
         self.transform = transform
         self.train = train
 
-        # Load data from directory
-        if train:
-            filename = "shd_train.h5"
-        else:
-            filename = "shd_test.h5"
+        filename = "shd_train.h5" if train else "shd_test.h5"
 
-        # Load h5s
         with h5py.File(root / filename, "r") as f:
             print("Keys: %s" % f.keys())
             self.times = [np.array(t) for t in f["spikes"]["times"]]
@@ -26,10 +27,8 @@ class SHDDataset(Dataset):
 
         print(len(self.times), len(self.units), len(self.labels))
 
-        if self.train:
-            tensor_time = math.ceil((1.369 / t_bin_size) + 1)
-        else:
-            tensor_time = math.ceil((1.17 / t_bin_size) + 1)
+        duration = 1.369 if self.train else 1.17
+        tensor_time = math.ceil(duration / t_bin_size + 1)
 
         self.data = torch.zeros((len(self.times), tensor_time, 700), dtype=torch.uint8)
 
@@ -47,18 +46,6 @@ class SHDDataset(Dataset):
         self.data = self.data.to(device)
         self.labels = self.labels.to(device)
 
-        '''
-        self.times is an array of floats containing the time in seconds of their corresponding spike
-        self.units is an array of integers containing the input neuron that the spike detailed in timings is in
-        '''
-
-        '''
-        Structure:
-          1. ["extra", "labels", "spikes"]
-          2. [], [int(class)], ["times", "units"]
-          3. [], _, , [float(time)] [int(inp_neuron)]
-        '''
-
     def __getitem__(self, idx):
         spikes = self.data[idx]
         label = self.labels[idx]
@@ -73,6 +60,7 @@ class SHDDataset(Dataset):
 
     def shape(self):
         return self.data.shape
+
 
 if __name__ == "__main__":
     import pathlib

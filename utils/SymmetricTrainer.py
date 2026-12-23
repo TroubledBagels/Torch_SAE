@@ -6,13 +6,16 @@ import torch
 import torch.nn as nn
 import tqdm
 
+
 def _loss_scalar(loss):
     if loss.ndim == 0:
         return loss
     return loss.mean()
 
+
 def _criterion_name(criterion):
     return getattr(criterion, "__name__", criterion.__class__.__name__).lower()
+
 
 def reconstruction_metrics(outputs, targets):
     """Exact-timestep spike reconstruction counts."""
@@ -22,6 +25,7 @@ def reconstruction_metrics(outputs, targets):
     fp = ((outputs == 1) & (targets == 0)).sum().item()
     fn = ((outputs == 0) & (targets == 1)).sum().item()
     return tp, fp, fn
+
 
 def reconstruction_metrics_tolerant(outputs, targets, tolerance=2):
     """
@@ -70,6 +74,7 @@ def reconstruction_metrics_tolerant(outputs, targets, tolerance=2):
         fn += len(target_times) - matched
     return tp, fp, fn
 
+
 def f1_from_counts(tp, fp, fn):
     if tp + fp > 0:
         precision = tp / (tp + fp)
@@ -84,6 +89,7 @@ def f1_from_counts(tp, fp, fn):
     else:
         f1 = 0.0
     return precision, recall, f1
+
 
 def _diagnostic_loss_per_timestep(outputs, targets, criterion, tau=10.0):
     """
@@ -104,6 +110,7 @@ def _diagnostic_loss_per_timestep(outputs, targets, criterion, tau=10.0):
             target_trace[..., t] = alpha * target_trace[..., t - 1] + targets[..., t]
         return ((pred_trace - target_trace) ** 2).mean(dim=(0, 1))
     return ((outputs - targets) ** 2).mean(dim=(0, 1))
+
 
 def plot_stage_reconstruction(targets, outputs, layer_spikes, epoch, stage_name, criterion, tau=10.0):
     target = targets[0].detach().cpu()
@@ -136,6 +143,7 @@ def plot_stage_reconstruction(targets, outputs, layer_spikes, epoch, stage_name,
     plt.tight_layout()
     plt.show()
 
+
 class TemporarySpikingReadout(nn.Module):
     def __init__(self, input_size, output_size, beta=0.9, threshold=1.0, surrogate_slope=25):
         super().__init__()
@@ -153,6 +161,7 @@ class TemporarySpikingReadout(nn.Module):
     def forward_step(self, x, state):
         return self.lif(self.linear(x), state)
 
+
 @dataclass
 class ProgressiveStage:
     name: str
@@ -163,6 +172,7 @@ class ProgressiveStage:
     use_temp_readout: bool
     temp_input_size: int | None = None
     temp_output_size: int | None = None
+
 
 class ProgressiveSpikingAutoencoderTrainer:
     """
@@ -871,6 +881,7 @@ class ProgressiveSpikingAutoencoderTrainer:
             )
         print("=" * 88)
         print("")
+
     def _print_fine_tune_recap(self, results):
         epochs = len(results["train_loss"])
         first_train_loss = results["train_loss"][0]
@@ -927,6 +938,7 @@ class ProgressiveSpikingAutoencoderTrainer:
             )
         print("=" * 88)
         print("")
+
     def _print_training_recap(self, results):
         print("")
         print("#" * 88)
@@ -1362,6 +1374,7 @@ class ProgressiveSpikingAutoencoderTrainer:
         results["epochs_trained"] = len(results["train_loss"])
         self._print_fine_tune_recap(results)
         return results
+
     def test(self, test_loader, plot=False, tau=10.0, print_results=True):
         """
         Run a test-only evaluation of the current model weights.

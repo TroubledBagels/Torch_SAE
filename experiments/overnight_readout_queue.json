@@ -1,0 +1,63 @@
+{
+  "seeds": [42, 43, 44],
+  "split_seed": 42,
+  "min_epochs": 30,
+  "max_epochs": 100,
+  "patience": 10,
+  "batch_size": 8,
+  "lr": 0.001,
+  "steps": null,
+  "threads": 4,
+  "grid": false,
+  "data_dir": "~/data/shd/SHD",
+  "trials": [
+    {
+      "name": "32ms-fast-latent",
+      "window": 32,
+      "augmentation": "none",
+      "positive_weight": 4.0,
+      "voltage_weight": 0.5,
+      "fn_weight": 2.0,
+      "hidden_beta": 0.8,
+      "latent_beta": 0.2,
+      "output_beta": 0.2,
+      "learn_beta": false
+    },
+    {
+      "name": "64ms-fast-latent",
+      "window": 64,
+      "augmentation": "none",
+      "positive_weight": 4.0,
+      "voltage_weight": 0.5,
+      "fn_weight": 2.0,
+      "hidden_beta": 0.8,
+      "latent_beta": 0.2,
+      "output_beta": 0.2,
+      "learn_beta": false
+    },
+    {
+      "name": "128ms-fast-latent",
+      "window": 128,
+      "augmentation": "none",
+      "positive_weight": 4.0,
+      "voltage_weight": 0.5,
+      "fn_weight": 2.0,
+      "hidden_beta": 0.8,
+      "latent_beta": 0.2,
+      "output_beta": 0.2,
+      "learn_beta": false
+    },
+    {
+      "name": "full-fast-latent",
+      "window": -1,
+      "augmentation": "none",
+      "positive_weight": 4.0,
+      "voltage_weight": 0.5,
+      "fn_weight": 2.0,
+      "hidden_beta": 0.8,
+      "latent_beta": 0.2,
+      "output_beta": 0.2,
+      "learn_beta": false
+    }
+  ]
+}

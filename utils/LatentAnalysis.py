@@ -756,39 +756,32 @@ def rolling_mean_by_sample(
     ``window=1`` returns the raw values (as a copy).  For spikes, the rolling
     mean is naturally interpretable as local spike density / firing fraction.
     """
-    x = np.asarray(data)
+    values = np.asarray(data)
     sample_ids = np.asarray(dataset_indices)
 
-    if x.ndim != 2:
-        raise ValueError(f"Expected latent data with shape [T, D], got {x.shape}")
-    if len(sample_ids) != len(x):
+    if values.ndim != 2:
+        raise ValueError(f"Expected latent data with shape [T, D], got {values.shape}")
+    if len(sample_ids) != len(values):
         raise ValueError(
             "dataset_indices must contain one entry for every latent timestep"
         )
 
     window = max(1, int(window))
     if window == 1:
-        return x.copy()
+        return values.copy()
 
-    # Float output avoids integer truncation when smoothing binary spike arrays.
-    out = np.empty(x.shape, dtype=np.result_type(x.dtype, np.float32))
-
-    # np.unique sorts the IDs, but assignment uses the original global indices,
-    # so the concatenated ordering is preserved exactly.
+    # Float output retains fractional firing rates for binary spike inputs.
+    smoothed = np.empty(values.shape, dtype=np.result_type(values.dtype, np.float32))
     for sample_id in np.unique(sample_ids):
-        idx = np.flatnonzero(sample_ids == sample_id)
-        if len(idx) == 0:
+        indices = np.flatnonzero(sample_ids == sample_id)
+        if len(indices) == 0:
             continue
+        sample = pd.DataFrame(values[indices])
+        rolling = sample.rolling(window=window, center=True, min_periods=1).mean()
+        # Assign at the original indices, even when recordings are interleaved.
+        smoothed[indices] = rolling.to_numpy(dtype=smoothed.dtype, copy=False)
 
-        local = pd.DataFrame(x[idx])
-        smoothed = local.rolling(
-            window=window,
-            center=True,
-            min_periods=1,
-        ).mean()
-        out[idx] = smoothed.to_numpy(dtype=out.dtype, copy=False)
-
-    return out
+    return smoothed
 
 
 def rolling_source_name(signal_source: str, window: int) -> str:

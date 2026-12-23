@@ -5,6 +5,7 @@ import utils.Network as N
 import tqdm
 import matplotlib.pyplot as plt
 
+
 def align_for_delay(inputs, outputs, delay=0):
     """
     Align network output with the desired target in time.
@@ -96,6 +97,7 @@ def plot_reconstruction(inputs, outputs, epoch, criterion, tau=10.0, delay=0):
     plt.tight_layout()
     plt.show()
 
+
 def van_rossum_loss(pred_spikes, target_spikes, tau=10.0):
     alpha = torch.exp(torch.tensor(-1.0 / tau, device=pred_spikes.device))
 
@@ -109,8 +111,8 @@ def van_rossum_loss(pred_spikes, target_spikes, tau=10.0):
         pred_trace[..., t] = alpha * pred_trace[..., t - 1] + pred_spikes[..., t]
         target_trace[..., t] = alpha * target_trace[..., t - 1] + target_spikes[..., t]
 
-
     return F.mse_loss(pred_trace, target_trace)
+
 
 def _causal_exp_trace(spikes, tau):
     """
@@ -235,6 +237,7 @@ def reconstruction_metrics(outputs, targets):
 
     return tps, fps, fns
 
+
 def _normal_train_multilayer(model, tr_dl, te_dl, optimizer, criterion, device, num_epochs, delay=0):
     model.to(device)
     model.train()
@@ -253,7 +256,7 @@ def _normal_train_multilayer(model, tr_dl, te_dl, optimizer, criterion, device, 
             optimizer.step()
 
             running_loss += loss.item()
-            pbar.set_postfix(loss=running_loss/(i+1))
+            pbar.set_postfix(loss=running_loss / (i + 1))
 
         epoch_loss = running_loss / len(tr_dl.dataset)
         print(f'Epoch [{epoch + 1}/{num_epochs}], Loss: {epoch_loss:.4f}')
@@ -293,6 +296,7 @@ def _normal_train_multilayer(model, tr_dl, te_dl, optimizer, criterion, device, 
         f1 = 2 * (prec * rec) / (prec + rec) if (prec + rec) > 0 else 0.0
         print(f'Precision: {prec:.4f}, Recall: {rec:.4f}, F1 Score: {f1:.4f}')
 
+
 def normal_train(model, tr_dl, te_dl, optimizer, criterion, device, num_epochs=10, delay=0):
     # if isinstance(model, N.MultilayerAE) or isinstance(model, N.RecurrentSpikingAutoencoder):
     #     return _normal_train_multilayer(model, tr_dl, te_dl, optimizer, criterion, device, num_epochs, delay=delay)
@@ -312,7 +316,6 @@ def normal_train(model, tr_dl, te_dl, optimizer, criterion, device, num_epochs=1
         for i, (inputs, _) in enumerate(pbar):
             inputs = inputs.to(device)
 
-            # inputs = inputs.reshape(inputs.size(0), inputs.size(2), inputs.size(1))
 
             optimizer.zero_grad()
             outputs = model(inputs)
@@ -322,7 +325,7 @@ def normal_train(model, tr_dl, te_dl, optimizer, criterion, device, num_epochs=1
             optimizer.step()
 
             running_loss += loss.item()
-            pbar.set_postfix(loss=running_loss/(i+1))
+            pbar.set_postfix(loss=running_loss / (i + 1))
             # exit()
 
         epoch_loss = running_loss / len(tr_dl.dataset)
@@ -340,7 +343,6 @@ def normal_train(model, tr_dl, te_dl, optimizer, criterion, device, num_epochs=1
         with torch.no_grad():
             for batch_idx, (inputs, _) in enumerate(qbar):
                 inputs = inputs.to(device)
-                # inputs = inputs.reshape(inputs.size(0), inputs.size(2), inputs.size(1))
                 outputs = model(inputs)
                 aligned_outputs, aligned_targets = align_for_delay(inputs, outputs, delay)
 
@@ -371,7 +373,6 @@ def normal_train(model, tr_dl, te_dl, optimizer, criterion, device, num_epochs=1
     print(f"Trained model with best f1 score: {cur_best_f1:.4f}")
 
     return cur_best
-
 
 
 def _freeze_train_batch(model, tr_dl, te_dl, optimizer, criterion, device, num_epochs, backwards, delay=0):
@@ -459,6 +460,7 @@ def _freeze_train_batch(model, tr_dl, te_dl, optimizer, criterion, device, num_e
         model.train()
 
     return None
+
 
 def freeze_train(model, tr_dl, te_dl, optimizer, criterion, device, num_epochs=10, backwards=True, batchwise=False, delay=0):
     if batchwise:

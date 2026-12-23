@@ -5,6 +5,8 @@ import matplotlib.pyplot as plt
 
 
 class CMAES:
+    """CMA-ES with a diagonal covariance and lower fitness preferred."""
+
     def __init__(self, mean, sigma=0.05, population_size=None):
         self.mean = mean.clone()
         self.n = mean.numel()
@@ -13,7 +15,9 @@ class CMAES:
         self.pop_size = population_size or 4 + int(3 * math.log(self.n))
         self.mu = self.pop_size // 2
 
-        weights = torch.log(torch.tensor(self.mu + 0.5, device=mean.device)) - torch.log(torch.arange(1, self.mu + 1, device=mean.device).float())
+        ranks = torch.arange(1, self.mu + 1, device=mean.device).float()
+        max_rank = torch.tensor(self.mu + 0.5, device=mean.device)
+        weights = torch.log(max_rank) - torch.log(ranks)
         self.weights = weights / weights.sum()
         self.mu_eff = 1 / torch.sum(self.weights ** 2).item()
 
@@ -31,27 +35,34 @@ class CMAES:
         self.generation = 0
 
     def ask(self):
-        z = torch.randn(self.pop_size, self.n, device=self.mean.device)
-        y = z * torch.sqrt(self.cov)
-        candidates = self.mean.unsqueeze(0) + self.sigma * y
-        return candidates, y
+        noise = torch.randn(self.pop_size, self.n, device=self.mean.device)
+        steps = noise * torch.sqrt(self.cov)
+        candidates = self.mean.unsqueeze(0) + self.sigma * steps
+        return candidates, steps
 
     def tell(self, candidates, y, fitness):
-        order = torch.argsort(fitness)
-        y_best = y[order[:self.mu]]
-        y_mean = torch.sum(self.weights[:, None] * y_best, dim=0)
+        best_indices = torch.argsort(fitness)[:self.mu]
+        selected_steps = y[best_indices]
+        mean_step = torch.sum(self.weights[:, None] * selected_steps, dim=0)
 
-        self.mean = self.mean + self.sigma * y_mean
+        self.mean = self.mean + self.sigma * mean_step
 
-        self.ps = (1 - self.cs) * self.ps + math.sqrt(self.cs * (2 - self.cs) * self.mu_eff) * y_mean / torch.sqrt(self.cov)
+        # Update the step-size path in covariance-normalised coordinates.
+        self.ps = (
+            (1 - self.cs) * self.ps
+            + math.sqrt(self.cs * (2 - self.cs) * self.mu_eff) * mean_step / torch.sqrt(self.cov)
+        )
 
         ps_norm = torch.linalg.vector_norm(self.ps).item()
         denominator = math.sqrt(1 - (1 - self.cs) ** (2 * (self.generation + 1)))
         hsig = float(ps_norm / denominator < (1.4 + 2 / (self.n + 1)) * self.chi_n)
 
-        self.pc = (1 - self.cc) * self.pc + hsig * math.sqrt(self.cc * (2 - self.cc) * self.mu_eff) * y_mean
+        self.pc = (
+            (1 - self.cc) * self.pc
+            + hsig * math.sqrt(self.cc * (2 - self.cc) * self.mu_eff) * mean_step
+        )
 
-        rank_mu = torch.sum(self.weights[:, None] * (y_best ** 2), dim=0)
+        rank_mu = torch.sum(self.weights[:, None] * (selected_steps ** 2), dim=0)
         correction = self.c1 * (1 - hsig) * self.cc * (2 - self.cc)
 
         self.cov = (1 - self.c1 - self.cmu + correction) * self.cov + self.c1 * self.pc ** 2 + self.cmu * rank_mu
@@ -84,6 +95,7 @@ def process_outputs(outputs, criterion):
 
     if loss_type == "vr":
         return torch.sigmoid(outputs)
+
 
 def get_encoder_params(model):
     return [p for p in model.encoder.parameters() if p.requires_grad]
@@ -128,6 +140,7 @@ def reconstruction_metrics(outputs, targets, criterion, threshold=0.5):
     fn = (~predictions & targets).sum().item()
 
     return tp, fp, fn
+
 
 def plot_reconstruction(inputs, outputs, criterion, threshold=0.5):
     loss_type = get_loss_type(criterion)
